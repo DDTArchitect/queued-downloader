@@ -171,38 +171,48 @@ class Queue {
 		}
 	}
 
-	/** Downloads a single track. Returns false if the job should stop. */
+	/**
+	 * Downloads a single track. Returns false if the job should stop.
+	 *
+	 * Everything lives inside the try, metadata lookups included. flacTags() gathers
+	 * title, cover, lyrics and the rest with a bare Promise.all, so a 500 from Tidal's
+	 * lyrics endpoint rejects the whole tag fetch — and anything thrown out of here
+	 * reaches runJob, which fails the entire remaining album over one bad track.
+	 */
 	private async downloadTrack(job: DownloadJob, mediaItem: MediaItem): Promise<boolean> {
-		if (settings.useRealMAX) mediaItem = (await mediaItem.max()) ?? mediaItem;
-
-		const { tags } = await mediaItem.flacTags();
-		const title = tags.title ?? job.label;
-		job.current = { title, downloaded: 0, total: 0, percent: 0 };
-		this.emit();
-
-		const fileName = await getFileName(mediaItem, settings.downloadQuality);
-		const path = job.downloadFolder !== undefined ? [job.downloadFolder, fileName] : await getDownloadPath(fileName);
-		// No path means the save dialog was dismissed, treat that as cancelling the job
-		if (path === undefined) {
-			this.cancelActive = true;
-			return false;
-		}
-
-		const stopPolling = safeInterval(
-			unloads,
-			async () => {
-				const progress = await mediaItem.downloadProgress();
-				if (progress === undefined || job.current === undefined) return;
-				const { total, downloaded } = progress;
-				if (total === undefined || downloaded === undefined) return;
-				job.current.total = total;
-				job.current.downloaded = downloaded;
-				job.current.percent = total === 0 ? 0 : (downloaded / total) * 100;
-				this.emit();
-			},
-			PROGRESS_INTERVAL,
-		);
+		let title = job.label;
+		let stopPolling: ReturnType<typeof safeInterval> | undefined;
 		try {
+			if (settings.useRealMAX) mediaItem = (await mediaItem.max()) ?? mediaItem;
+
+			const { tags } = await mediaItem.flacTags();
+			title = tags.title ?? job.label;
+			job.current = { title, downloaded: 0, total: 0, percent: 0 };
+			this.emit();
+
+			const fileName = await getFileName(mediaItem, settings.downloadQuality);
+			const path = job.downloadFolder !== undefined ? [job.downloadFolder, fileName] : await getDownloadPath(fileName);
+			// No path means the save dialog was dismissed, treat that as cancelling the job
+			if (path === undefined) {
+				this.cancelActive = true;
+				return false;
+			}
+
+			stopPolling = safeInterval(
+				unloads,
+				async () => {
+					const progress = await mediaItem.downloadProgress();
+					if (progress === undefined || job.current === undefined) return;
+					const { total, downloaded } = progress;
+					if (total === undefined || downloaded === undefined) return;
+					job.current.total = total;
+					job.current.downloaded = downloaded;
+					job.current.percent = total === 0 ? 0 : (downloaded / total) * 100;
+					this.emit();
+				},
+				PROGRESS_INTERVAL,
+			);
+
 			await mediaItem.download(path, settings.downloadQuality);
 			job.completed++;
 			// Peg to 100%, the last poll usually lands a little short of the total
@@ -214,10 +224,12 @@ class Queue {
 			job.failed++;
 			trace.msg.err.withContext(`Failed to download ${title}`)(err);
 		} finally {
-			stopPolling();
-			// safeInterval registers the unload but clearing it doesn't deregister,
-			// so drop it by hand or the set grows by one per downloaded track
-			unloads.delete(stopPolling);
+			if (stopPolling !== undefined) {
+				stopPolling();
+				// safeInterval registers the unload but clearing it doesn't deregister,
+				// so drop it by hand or the set grows by one per downloaded track
+				unloads.delete(stopPolling);
+			}
 			// Deliberately not clearing job.current: the next track doesn't set it until
 			// max() and flacTags() return, and blanking it leaves the status pill empty
 			// for that whole gap. runJob clears it once the job is actually over.
